@@ -1,0 +1,322 @@
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <Wire.h>
+#include <MPU6050.h>
+#include <TinyGPSPlus.h>
+#include <math.h>
+
+#include <WiFiClientSecure.h>
+#include <UniversalTelegramBot.h>
+
+// ---------------- WIFI ----------------
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+
+// ---------------- FIREBASE ----------------
+#define API_KEY "YOUR_FIREBASE_API_KEY"
+#define DATABASE_URL "YOUR_FIREBASE_DATABASE_URL"
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ---------------- TELEGRAM ----------------
+#define BOT_TOKEN "YOUR_TELEGRAM_BOT_TOKEN"
+#define CHAT_ID "YOUR_TELEGRAM_CHAT_ID"
+
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+
+// ---------------- OBJECTS ----------------
+TinyGPSPlus gps;
+MPU6050 mpu;
+
+// -------- PIN DEFINITIONS --------
+#define gpsSerial Serial2
+#define TOUCH_PIN 4
+#define EYE_SENSOR_PIN 5
+#define MQ3_PIN 34
+
+#define RELAY_PIN 23
+#define BUZZER_PIN 18
+
+// -------- THRESHOLDS --------
+#define ALCOHOL_THRESHOLD 2100
+#define FALL_THRESHOLD 1.00
+#define EYE_CLOSE_TIME 5000
+#define G 16384.0
+
+// -------- VARIABLES --------
+bool helmetStatus = false;
+bool alcoholDetected = false;
+bool accidentDetected = false;
+bool ignitionState = false;
+
+unsigned long closeStart = 0;
+bool eyeClosed = false;
+bool drowsyDetected = false;
+
+const unsigned long DROWSY_TIME = 3000;
+
+unsigned long lastPrint = 0;
+unsigned long lastFirebase = 0;
+
+float totalAcc = 0;
+
+// ================= TELEGRAM FUNCTION =================
+
+void sendTelegramAlert()
+{
+  String message = "🚨 SMART HELMET ALERT 🚨\n";
+
+  if(accidentDetected)
+  message += "Accident Detected!\n";
+
+  if(drowsyDetected)
+  message += "Rider Drowsy!\n";
+
+  if(alcoholDetected)
+  message += "Alcohol Detected!\n";
+
+  if (gps.location.isValid())
+  {
+    message += "Location:\n";
+    message += "https://maps.google.com/?q=";
+    message += String(gps.location.lat(),6);
+    message += ",";
+    message += String(gps.location.lng(),6);
+  }
+
+  bot.sendMessage(CHAT_ID, message, "");
+}
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // -------- WiFi --------
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting to WiFi");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.print(".");
+    delay(500);
+  }
+
+  Serial.println("\nWiFi Connected");
+
+  client.setInsecure(); 
+  // Telegram HTTPS
+
+  // -------- Firebase --------
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+
+  Firebase.signUp(&config, &auth, "", "");
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+
+  // -------- GPS --------
+  gpsSerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  // -------- PIN MODES --------
+  pinMode(TOUCH_PIN, INPUT_PULLUP);
+  pinMode(EYE_SENSOR_PIN, INPUT_PULLUP);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // -------- RELAY --------
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, HIGH);
+
+  // -------- MPU6050 --------
+  Wire.begin(21, 22);
+  mpu.initialize();
+
+  Serial.println("Accelerometer (MPU6050) Test");
+
+  if (mpu.testConnection()) {
+    Serial.println("MPU6050 Connected Successfully");
+  } else {
+    Serial.println("MPU6050 Connection Failed");
+  }
+
+  Serial.println("--------------------------------");
+
+}
+
+void loop() {
+
+  while (gpsSerial.available()) {
+    gps.encode(gpsSerial.read());
+  }
+
+  yield();
+
+  // -------- HELMET DETECTION --------
+  int touchValue = digitalRead(TOUCH_PIN);
+
+  if (touchValue == HIGH)
+    helmetStatus = true;
+  else
+    helmetStatus = false;
+
+  // -------- ALCOHOL DETECTION --------
+  int val = analogRead(MQ3_PIN);
+  alcoholDetected = val > ALCOHOL_THRESHOLD;
+
+  // -------- DROWSINESS DETECTION --------
+  int state = digitalRead(EYE_SENSOR_PIN);
+
+  if (state == HIGH && !eyeClosed)
+  {
+    eyeClosed = true;
+    closeStart = millis();
+    drowsyDetected = false;
+    Serial.println("Eye Closed");
+  }
+
+  if (eyeClosed && !drowsyDetected)
+  {
+    if (millis() - closeStart >= DROWSY_TIME)
+    {
+      Serial.println("DROWSINESS DETECTED");
+      drowsyDetected = true;
+    }
+  }
+
+  if (state == LOW && eyeClosed)
+  {
+    eyeClosed = false;
+    Serial.println("Eye Opened");
+  }
+
+  // -------- ACCIDENT DETECTION --------
+  int16_t ax, ay, az;
+  mpu.getAcceleration(&ax, &ay, &az);
+
+  float Ax = ax / G;
+  float Ay = ay / G;
+  float Az = az / G;
+
+  totalAcc = sqrt(Ax * Ax + Ay * Ay + Az * Az);
+
+  if (totalAcc > FALL_THRESHOLD)
+  {
+    accidentDetected = true;
+  }
+  else
+  {
+    accidentDetected = false;
+  }
+
+  // -------- RELAY CONTROL --------
+  ignitionState = (helmetStatus == true && alcoholDetected == false);
+
+  if (ignitionState)
+    digitalWrite(RELAY_PIN, LOW);
+  else
+    digitalWrite(RELAY_PIN, HIGH);
+
+  // -------- BUZZER ALERT --------
+  if (drowsyDetected || accidentDetected)
+  {
+    digitalWrite(BUZZER_PIN, HIGH);
+
+    if(accidentDetected)
+    {
+      sendTelegramAlert();
+    }
+  }
+  else
+  {
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+
+  // -------- SERIAL PRINT --------
+  if (millis() - lastPrint > 1000)
+  {
+
+    Serial.print("Alcohol Level: ");
+    Serial.print(val);
+
+    if (val > ALCOHOL_THRESHOLD)
+      Serial.println("  🚫 ALCOHOL DETECTED");
+    else
+      Serial.println("  ✅ SAFE");
+
+    Serial.println("------------- SENSOR DATA -------------");
+
+    Serial.print("Helmet: ");
+    Serial.println(helmetStatus ? "WORN" : "NOT WORN");
+
+    Serial.print("Alcohol: ");
+    Serial.println(alcoholDetected ? "DETECTED" : "SAFE");
+
+    Serial.print("Drowsy: ");
+    Serial.println(drowsyDetected ? "YES" : "NO");
+
+    Serial.print("Accident: ");
+    Serial.println(accidentDetected ? "YES" : "NO");
+
+    Serial.print("Total Acceleration: ");
+    Serial.println(totalAcc);
+
+    if (gps.location.isValid())
+      displayLocationInfo();
+    else
+      Serial.println("GPS: No valid fix");
+
+    Serial.println("---------------------------------------\n");
+
+    lastPrint = millis();
+  }
+
+  // -------- FIREBASE UPLOAD --------
+  if (millis() - lastFirebase > 5000)
+  {
+
+    Firebase.RTDB.setBool(&fbdo, "/Helmet/Helmet_Worn", helmetStatus);
+    Firebase.RTDB.setBool(&fbdo, "/Helmet/Alcohol_Detected", alcoholDetected);
+    Firebase.RTDB.setBool(&fbdo, "/Helmet/Drowsy", drowsyDetected);
+    Firebase.RTDB.setBool(&fbdo, "/Helmet/Accident", accidentDetected);
+    Firebase.RTDB.setFloat(&fbdo, "/Helmet/Total_Acceleration", totalAcc);
+
+    Firebase.RTDB.setBool(&fbdo, "/Helmet/Ignition", (helmetStatus && !alcoholDetected));
+
+    if (gps.location.isValid()) {
+      Firebase.RTDB.setFloat(&fbdo, "/Helmet/Latitude", gps.location.lat());
+      Firebase.RTDB.setFloat(&fbdo, "/Helmet/Longitude", gps.location.lng());
+    }
+
+    lastFirebase = millis();
+  }
+
+  delay(500);
+}
+
+// ================= GPS DISPLAY FUNCTION =================
+
+void displayLocationInfo()
+{
+
+  Serial.println("----------- GPS INFO -----------");
+
+  Serial.print("Latitude: ");
+  Serial.println(gps.location.lat(), 6);
+
+  Serial.print("Longitude: ");
+  Serial.println(gps.location.lng(), 6);
+
+  Serial.print("Satellites: ");
+  Serial.println(gps.satellites.value());
+
+  Serial.print("Speed (km/h): ");
+  Serial.println(gps.speed.kmph());
+
+  Serial.print("Altitude (m): ");
+  Serial.println(gps.altitude.meters());
+
+  Serial.println("--------------------------------");
+}
